@@ -66,12 +66,19 @@ impl fmt::Display for FetchError {
 impl std::error::Error for FetchError {}
 
 /// The HTTP client every request shares: answers of every status are read
-/// (the canvas URL's errors carry a message), a stalled server gives up, and
-/// the app key never follows a redirect to another host.
+/// (the canvas URL's errors carry a message), a stalled server gives up, the
+/// app key never follows a redirect to another host, and certificates are
+/// checked against the computer's own trusted roots (an HTTPS-inspecting
+/// antivirus adds its root there; the bundled web roots would refuse it).
 pub(crate) fn agent() -> &'static ureq::Agent {
     static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
     AGENT.get_or_init(|| {
         ureq::Agent::config_builder()
+            .tls_config(
+                ureq::tls::TlsConfig::builder()
+                    .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+                    .build(),
+            )
             .http_status_as_error(false)
             .timeout_connect(Some(Duration::from_secs(30)))
             .timeout_recv_response(Some(Duration::from_secs(30)))

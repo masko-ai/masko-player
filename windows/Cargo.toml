@@ -15,8 +15,10 @@ masko-player-engine = { path = "../engine" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # The canvas URL and its files (delivery.rs, kept.rs): blocking HTTPS with
-# rustls and the bundled web roots, no async runtime, no gzip.
-ureq = { version = "3", default-features = false, features = ["rustls"] }
+# rustls, no async runtime, no gzip. Certificates are checked by the computer
+# itself (platform-verifier), so an antivirus or parental-control app that
+# inspects HTTPS with its own root is trusted, as it is in the browser.
+ureq = { version = "3", default-features = false, features = ["rustls", "platform-verifier"] }
 sha2 = "0.10"
 # Install ids and temporary file names; ring already depends on it.
 getrandom = "0.2"
