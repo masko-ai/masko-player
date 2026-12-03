@@ -1,3 +1,9 @@
+## 0.1.24
+
+- No change to the Flutter API. The Swift package adds `MaskoClipBody`,
+  which measures where a mascot's body sits in a stacked AV1 clip, so an
+  Apple app can find its clickable area without HEVC copies of the clips.
+
 ## 0.1.23
 
 - No change to the Flutter API. On Android the player asks for AV1 clips
