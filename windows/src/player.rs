@@ -122,6 +122,11 @@ pub struct Options {
     pub target: String,
     /// Plays sound; false leaves the computer's sound alone (tests).
     pub audio: bool,
+    /// Shows a pose's still picture where its clip cannot play, and before
+    /// the first clip is ready (rules.md 9.5). False never shows a picture:
+    /// the clip on screen holds its frame instead, so the mascot keeps the
+    /// size and look of its animations. A desktop pet sets it false.
+    pub stills: bool,
 }
 
 impl Options {
@@ -132,6 +137,7 @@ impl Options {
             size,
             target: delivery::TARGET.to_string(),
             audio: true,
+            stills: true,
         }
     }
 }
@@ -296,6 +302,7 @@ pub struct MaskoPlayer {
     clock: PlayClock,
     auto_play: bool,
     auto_play_chosen: bool,
+    stills: bool,
     booted: bool,
     first_frame_ready: bool,
     started: bool,
@@ -422,6 +429,7 @@ impl MaskoPlayer {
             clock: PlayClock::default(),
             auto_play: options.auto_play.unwrap_or(true),
             auto_play_chosen: options.auto_play.is_some(),
+            stills: options.stills,
             booted: false,
             first_frame_ready: false,
             started: false,
@@ -1206,6 +1214,7 @@ impl MaskoPlayer {
         let link = self
             .delivery
             .as_ref()
+            .filter(|_| self.stills)
             .and_then(|d| d.stills.get(pose).cloned());
         let Some(link) = link else {
             return self.present_still(None, showing);
@@ -1228,9 +1237,13 @@ impl MaskoPlayer {
             self.slots[v].pause(uptime, audio.as_deref());
             self.shows[v] = None;
         }
-        self.visible = None;
-        self.still_frame = frame;
-        self.changed = true;
+        if self.stills || self.visible.is_none() {
+            self.visible = None;
+            self.still_frame = frame;
+            self.changed = true;
+        }
+        // Without stills the clip on screen stays, held on its frame, until
+        // the next clip swaps in from the other slot.
         let poster = showing.poster;
         let edge = showing.edge.clone();
         self.still = Some(showing);

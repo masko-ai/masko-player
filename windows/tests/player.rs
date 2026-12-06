@@ -194,6 +194,29 @@ fn real_av1_clips_swap_on_a_decoded_picture_and_end_on_their_length() {
 }
 
 #[test]
+fn without_stills_a_clip_that_cannot_play_holds_the_picture_on_screen() {
+    let mut json: serde_json::Value = serde_json::from_str(&delivery(
+        fixture("loop-av1.mp4").to_str().unwrap(),
+        fixture("move-av1.mp4").to_str().unwrap(),
+    ))
+    .unwrap();
+    // The wave pose's loop cannot play.
+    json["runtimeGraph"]["edges"][1]["videos"]["av1"] =
+        serde_json::json!(fixture("missing-av1.mp4").to_str().unwrap());
+    let mut options = options("player-no-stills");
+    options.stills = false;
+    let mut run = Run::new(MaskoPlayer::from_delivery(&json.to_string(), options));
+    run.wait("clip:idle-loop", 1);
+    run.player.set_bool("behavior::pointerHover", true, true);
+    run.wait("clip:still:wave", 1);
+    assert!(
+        run.player.frame().is_some(),
+        "no picture of the pose: the move's last frame stays on screen"
+    );
+    run.player.destroy();
+}
+
+#[test]
 fn a_paused_player_holds_its_picture_and_resumes() {
     let json = delivery(
         fixture("loop-av1.mp4").to_str().unwrap(),
