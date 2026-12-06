@@ -1,5 +1,5 @@
 group = "ai.masko"
-version = "0.1.24"
+version = "0.1.25"
 
 buildscript {
     val kotlinVersion = "2.4.0"

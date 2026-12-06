@@ -111,6 +111,10 @@ nothing and reports `clip_failed`.
   clips the mascot on screen has.
 - `autoPlay` in the initializer wins over the graph's `autoPlay`; left nil,
   the graph decides, else the mascot starts at once.
+- `stills = false` (set right after creating the player) shows no pose
+  picture ever: where a clip cannot play, the clip on screen holds its frame,
+  and nothing shows before the first clip is ready. The `.still` events still
+  come. Desktop pets use it, so the mascot never changes size.
 - Events, the same data as on every platform: `.pose(pose:)`,
   `.clip(clip:kind:rate:)` (`kind` is `.pose`, `.move` or `.still`),
   `.reactionDone(name:used:)`, `.movement(edge:movement:rate:seconds:)`

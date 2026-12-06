@@ -1,3 +1,7 @@
+## 0.1.25
+
+- Apple players: `stills = false` shows no pose picture; a clip that cannot play holds its last frame instead. The Flutter package itself is unchanged.
+
 ## 0.1.24
 
 - No change to the Flutter API. The Swift package adds `MaskoClipBody`,

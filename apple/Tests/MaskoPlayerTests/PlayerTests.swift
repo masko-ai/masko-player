@@ -398,6 +398,31 @@ final class PlayerTests: XCTestCase {
         XCTAssertEqual(player.position(), .init(clip: "still:working", time: 0))
     }
 
+    func testWithoutStillsAPoseClipThatFailsHoldsTheClipOnScreen() {
+        let player = makePlayer()
+        player.stills = false
+        player.boot()
+        a.decodeFirstFrame()
+        events = []
+        loader.failing = ["work-loop.mov"]
+        player.set("working", true)
+        end(a, after: 2)
+        b.decodeFirstFrame()
+        let before = stage.presented
+        end(b, after: 1)
+        XCTAssertEqual(events, ["clip:to-work", "movement:to-work", "pose:working", "error:clip_failed", "clip:still:working"])
+        XCTAssertEqual(stage.presented, before, "no picture: the clip on screen stays")
+        XCTAssertEqual(b.log.last, "pause")
+    }
+
+    func testWithoutStillsNothingShowsBeforeTheFirstClip() {
+        let player = makePlayer()
+        player.stills = false
+        loader.holding = true
+        player.boot()
+        XCTAssertFalse(stage.presented.contains(.still(FakeLoader.image)), "never a picture")
+    }
+
     func testAClipThatFailsWhilePlayingIsReported() {
         let player = started()
         a.failWhilePlaying()

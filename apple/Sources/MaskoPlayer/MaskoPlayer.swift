@@ -115,6 +115,12 @@ public final class MaskoPlayer {
 
     private var clock = PlayClock()
     private var autoPlay: Bool
+    /// Whether the player shows a pose's still picture where its clip cannot
+    /// play, and before the first clip is ready (rules.md 9.5). Off, it never
+    /// shows a picture: the clip on screen holds its frame instead, so the
+    /// mascot keeps the size and look of its animations, and nothing shows
+    /// before the first clip. On by default; a desktop pet turns it off.
+    public var stills = true
     private var booted = false
     /// The first frame is on screen, or cannot be shown.
     private var firstFrameReady = false
@@ -788,7 +794,7 @@ public final class MaskoPlayer {
         let showing = Showing(edge: "still:\(pose)", move: false, rate: 1, token: token, poster: poster)
         current = token
         dropPending()
-        guard let url = delivery?.stills[pose] else {
+        guard stills, let url = delivery?.stills[pose] else {
             return presentStill(nil, showing)
         }
         loader.image(url, key: "still:\(pose)") { [weak self] image in
@@ -798,12 +804,19 @@ public final class MaskoPlayer {
     }
 
     private func presentStill(_ image: CGImage?, _ showing: Showing) {
-        stage.present(.still(image))
-        if let v = visible {
+        if let v = visible, !stills {
+            // No picture: the clip on screen stays, held on its frame, until
+            // the next clip swaps in from the other slot.
             stage.slots[v].pause()
             shows[v] = nil
+        } else {
+            stage.present(.still(image))
+            if let v = visible {
+                stage.slots[v].pause()
+                shows[v] = nil
+            }
+            visible = nil
         }
-        visible = nil
         still = showing
         if showing.poster {
             firstFrameShown()
