@@ -20,6 +20,7 @@ Design notes that matter on-device:
 Usage:
     masko_pack.py build INPUT [-o OUT] [--fps 24] [--quality 9] [--bg 000000]
                              [--size 466] [--crop] [--loop]
+                             [--interpolate] [--cadence auto|none|2|3|4]
     masko_pack.py inspect PACK
     masko_pack.py preview PACK -o preview.mp4
     masko_pack.py verify  PACK
@@ -30,10 +31,12 @@ from __future__ import annotations
 import argparse
 import binascii
 import json
+import math
 import os
 import struct
 import subprocess
 import sys
+import threading
 import zlib
 
 MAGIC = b"MKPK"
@@ -92,14 +95,54 @@ def probe_resolution(path: str) -> tuple[int, int]:
     return int(s["width"]), int(s["height"])
 
 
-def has_real_alpha(path: str) -> bool:
+def probe_fps(path: str) -> float:
+    s = video_stream(ffprobe_json(path))
+    for key in ("avg_frame_rate", "r_frame_rate"):
+        raw = s.get(key)
+        if not raw:
+            continue
+        if isinstance(raw, str) and "/" in raw:
+            parts = raw.split("/", 1)
+            try:
+                num, den = float(parts[0]), float(parts[1])
+                if den > 0 and num > 0:
+                    return num / den
+            except ValueError:
+                continue
+        else:
+            try:
+                val = float(raw)
+                if val > 0:
+                    return val
+            except ValueError:
+                continue
+    return 24.0
+
+
+def _input_codec_args(path: str) -> list[str]:
+    """Use libvpx-vp9 for VP9 inputs when available so alpha planes are decoded."""
+    try:
+        codec = video_stream(ffprobe_json(path)).get("codec_name", "")
+    except Exception:
+        return []
+    if codec != "vp9":
+        return []
+    probe = subprocess.run(
+        ["ffmpeg", "-v", "error", "-c:v", "libvpx-vp9", "-i", path,
+         "-vframes", "1", "-f", "null", "-"],
+        capture_output=True)
+    return ["-c:v", "libvpx-vp9"] if probe.returncode == 0 else []
+
+
+def has_real_alpha(path: str, in_args: list[str] | None = None) -> bool:
     """Ground-truth alpha detection: decode one frame, look at the alpha plane.
 
     Container tags lie in both directions -- a WebM tagged alpha_mode=1 may be fully
     opaque, and a MOV tagged alpha_mode=none may carry a full alpha plane.
     """
+    codec_args = _input_codec_args(path) if in_args is None else in_args
     proc = subprocess.run(
-        ["ffmpeg", "-v", "error", "-i", path,
+        ["ffmpeg", "-v", "error", *codec_args, "-i", path,
          "-vf", "select=eq(n\\,0)", "-vframes", "1",
          "-pix_fmt", "rgba", "-f", "rawvideo", "-"],
         capture_output=True)
@@ -168,12 +211,13 @@ def build_filter(width: int, height: int, fps: int, bg: str, alpha: bool,
 
 
 def measure_bbox(path: str, width: int, height: int, fps: int, bg: str,
-                 alpha: bool) -> tuple[int, int, int, int, int]:
+                 alpha: bool, in_args: list[str] | None = None) -> tuple[int, int, int, int, int]:
     """Union bounding box of everything that differs from the background.
 
     Returns (x, y, w, h, used_pixels). Uses a coarse scan because we only need the
     extremes, not an exact mask.
     """
+    codec_args = _input_codec_args(path) if in_args is None else in_args
     bg_r, bg_g, bg_b = bg
     vf = f"fps={fps},scale={width}:{height}:flags=lanczos,setsar=1,format=rgba"
     cmd = ["ffmpeg", "-v", "error"]
@@ -182,7 +226,7 @@ def measure_bbox(path: str, width: int, height: int, fps: int, bg: str,
         # emit frames forever and the build would appear to hang.
         cmd += ["-f", "lavfi", "-t", str(_duration(path)), "-i",
                 f"color=c=0x{bg_r:02x}{bg_g:02x}{bg_b:02x}:s={width}x{height}:r={fps}"]
-    cmd += ["-i", path]
+    cmd += [*codec_args, "-i", path]
     if alpha:
         g = (f"[1:v]fps={fps},scale={width}:{height}:flags=lanczos,setsar=1,"
              f"format=rgba[fg];[0:v][fg]overlay=x=0:y=0,format=rgb24[out]")
@@ -266,6 +310,251 @@ def round_bbox(x: int, y: int, w: int, h: int, cw: int, ch: int) -> tuple[int, i
 
 
 # --------------------------------------------------------------------------- #
+# optional optical-flow interpolation & cadence detection
+# --------------------------------------------------------------------------- #
+
+def decode_composited_frames(path: str, size: int, bg_rgb: tuple[int, int, int],
+                             alpha: bool, in_args: list[str] | None = None) -> list:
+    """Decode source frames at native cadence and composite onto bg_rgb."""
+    import numpy as np
+
+    codec_args = _input_codec_args(path) if in_args is None else in_args
+    pix_fmt = "rgba" if alpha else "rgb24"
+    channels = 4 if alpha else 3
+    frame_bytes = size * size * channels
+    vf = f"scale={size}:{size}:flags=lanczos,setsar=1,format={pix_fmt}"
+    cmd = ["ffmpeg", "-hide_banner", "-v", "error", *codec_args, "-i", path,
+           "-vf", vf, "-f", "rawvideo", "-pix_fmt", pix_fmt, "-"]
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    assert proc.stdout is not None
+
+    bg_f = np.array(bg_rgb, dtype=np.float32).reshape(1, 1, 3)
+    frames = []
+    while True:
+        buf = proc.stdout.read(frame_bytes)
+        if not buf or len(buf) < frame_bytes:
+            break
+        if alpha:
+            rgba = np.frombuffer(buf, dtype=np.uint8).reshape(size, size, 4)
+            fg = rgba[:, :, :3].astype(np.float32)
+            a = rgba[:, :, 3:4].astype(np.float32) / 255.0
+            rgb = np.clip(fg * a + bg_f * (1.0 - a), 0, 255).round().astype(np.uint8)
+        else:
+            rgb = np.frombuffer(buf, dtype=np.uint8).reshape(size, size, 3).copy()
+        frames.append(rgb)
+
+    proc.stdout.close()
+    err = proc.stderr.read() if proc.stderr else b""
+    proc.wait()
+    if proc.returncode != 0:
+        sys.stderr.write(err.decode(errors="replace"))
+        raise SystemExit("ffmpeg failed while decoding frames")
+    if len(frames) < 2:
+        raise SystemExit(f"only {len(frames)} frame(s) decoded")
+    return frames
+
+
+def measure_bbox_from_frames(frames: list,
+                             bg_rgb: tuple[int, int, int]) -> tuple[int, int, int, int]:
+    """Union bounding box of everything differing from bg_rgb across frames."""
+    import numpy as np
+
+    height, width = frames[0].shape[:2]
+    bgv = np.array(bg_rgb, dtype=np.int16)
+    minx, miny, maxx, maxy = width, height, -1, -1
+    for img in frames:
+        mask = np.abs(img.astype(np.int16) - bgv).max(axis=2) > 6
+        cols = np.nonzero(mask.any(axis=0))[0]
+        if len(cols):
+            rows = np.nonzero(mask.any(axis=1))[0]
+            x0, x1 = int(cols.min()), int(cols.max())
+            y0, y1 = int(rows.min()), int(rows.max())
+            minx = min(minx, x0)
+            maxx = max(maxx, x1)
+            miny = min(miny, y0)
+            maxy = max(maxy, y1)
+    if maxx < 0:
+        return 0, 0, width, height
+    return minx, miny, maxx - minx + 1, maxy - miny + 1
+
+
+def _frame_diffs(frames: list, loop: bool) -> list[float]:
+    import numpy as np
+
+    n = len(frames)
+    count = n if loop else max(0, n - 1)
+    return [
+        float(np.mean(np.abs(frames[(i + 1) % n].astype(np.float32) - frames[i].astype(np.float32))))
+        for i in range(count)
+    ]
+
+
+def detect_cadence(frames: list, loop: bool = True,
+                   threshold: float = 2.2) -> tuple[int, float]:
+    """Detect animated-on-2s cadence (alternating held/stepped frame pairs)."""
+    import numpy as np
+
+    _ = loop
+    # Use non-loop diffs so an odd seam frame does not shift even/odd parity.
+    diffs = _frame_diffs(frames, loop=False)
+    if len(diffs) >= 8:
+        m = (len(diffs) // 2) * 2
+        even_mean = float(np.mean(diffs[0:m:2]))
+        odd_mean = float(np.mean(diffs[1:m:2]))
+        ratio = max(even_mean, odd_mean) / max(1e-4, min(even_mean, odd_mean))
+        if ratio >= threshold:
+            return 2, ratio
+        return 1, ratio
+    return 1, 1.0
+
+
+def cadence_uniformity(frames: list, loop: bool = True, period: int = 5) -> float:
+    """Ratio between the highest and lowest mean frame-diff phase mod period."""
+    import numpy as np
+
+    diffs = _frame_diffs(frames, loop=loop)
+    if len(diffs) < period * 2:
+        return 1.0
+    buckets = [float(np.mean(diffs[r::period])) for r in range(period)]
+    return max(buckets) / max(1e-4, min(buckets))
+
+
+def iter_interpolated_frames(keyframes: list, target_count: int, loop: bool = True,
+                             border_rgb: tuple[int, int, int] | None = None):
+    """Yield target_count frames resampled via bidirectional DIS optical flow."""
+    import cv2
+    import numpy as np
+
+    k = len(keyframes)
+    if k < 2:
+        raise ValueError("need at least 2 keyframes to interpolate")
+    if target_count < 2:
+        raise ValueError("target_count must be at least 2")
+
+    h, w = keyframes[0].shape[:2]
+    dis = cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_MEDIUM)
+    dis.setFinestScale(0)
+    dis.setGradientDescentIterations(25)
+    dis.setVariationalRefinementIterations(5)
+
+    gx, gy = np.meshgrid(np.arange(w, dtype=np.float32),
+                         np.arange(h, dtype=np.float32))
+    if border_rgb is not None:
+        warp_border_mode = cv2.BORDER_CONSTANT
+        warp_border_val = tuple(float(c) for c in border_rgb)
+    else:
+        warp_border_mode = cv2.BORDER_REPLICATE
+        warp_border_val = (0.0, 0.0, 0.0)
+
+    # Cache only the active segment so memory stays O(1) relative to clip length.
+    cur_pair: tuple[int, int] | None = None
+    f01 = f10 = im0_f = im1_f = None
+    for j in range(target_count):
+        if loop:
+            u = (j * k) / target_count
+            p = int(math.floor(u)) % k
+            p1 = (p + 1) % k
+            t = u - math.floor(u)
+        else:
+            u = (j * (k - 1)) / (target_count - 1)
+            p = min(k - 2, int(math.floor(u)))
+            p1 = p + 1
+            t = u - p
+
+        if t < 1e-6:
+            yield keyframes[p]
+            continue
+        if t > 1.0 - 1e-6:
+            yield keyframes[p1]
+            continue
+
+        pair = (p, p1)
+        if pair != cur_pair:
+            g0 = cv2.cvtColor(keyframes[p], cv2.COLOR_RGB2GRAY)
+            g1 = cv2.cvtColor(keyframes[p1], cv2.COLOR_RGB2GRAY)
+            f01 = dis.calc(g0, g1, None)
+            f10 = dis.calc(g1, g0, None)
+            im0_f = keyframes[p].astype(np.float32)
+            im1_f = keyframes[p1].astype(np.float32)
+            cur_pair = pair
+
+        f01_at_0 = cv2.remap(f01, gx - t * f01[..., 0], gy - t * f01[..., 1],
+                             cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+        map0_x = gx - t * f01_at_0[..., 0]
+        map0_y = gy - t * f01_at_0[..., 1]
+
+        f10_at_1 = cv2.remap(f10, gx - (1.0 - t) * f10[..., 0],
+                             gy - (1.0 - t) * f10[..., 1],
+                             cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+        map1_x = gx - (1.0 - t) * f10_at_1[..., 0]
+        map1_y = gy - (1.0 - t) * f10_at_1[..., 1]
+
+        w0 = cv2.remap(im0_f, map0_x, map0_y, cv2.INTER_CUBIC,
+                       borderMode=warp_border_mode, borderValue=warp_border_val)
+        w1 = cv2.remap(im1_f, map1_x, map1_y, cv2.INTER_CUBIC,
+                       borderMode=warp_border_mode, borderValue=warp_border_val)
+        yield np.clip((1.0 - t) * w0 + t * w1, 0, 255).round().astype(np.uint8)
+
+
+def interpolate_frames(keyframes: list, target_count: int, loop: bool = True,
+                       border_rgb: tuple[int, int, int] | None = None) -> list:
+    """Resample keyframes to target_count frames via bidirectional DIS optical flow."""
+    return list(iter_interpolated_frames(keyframes, target_count, loop=loop,
+                                         border_rgb=border_rgb))
+
+
+def encode_rgb_frames_to_mjpeg(frames, fps: int, quality: int,
+                               width: int | None = None,
+                               height: int | None = None) -> bytes:
+    """Stream RGB24 uint8 numpy frames into ffmpeg and return concatenated MJPEG bytes."""
+    it = iter(frames)
+    first = next(it, None)
+    if first is None:
+        raise SystemExit("no frames to encode")
+    h, w = (height or first.shape[0]), (width or first.shape[1])
+
+    cmd = ["ffmpeg", "-hide_banner", "-y", "-v", "error",
+           "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{w}x{h}", "-r", str(fps),
+           "-i", "pipe:0", "-an", "-map_metadata", "-1",
+           "-vf", "format=yuvj420p",
+           "-c:v", "mjpeg", "-q:v", str(quality), "-f", "mjpeg", "-"]
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+
+    stdout_chunks: list[bytes] = []
+    stderr_chunks: list[bytes] = []
+
+    def _drain(stream, bucket: list[bytes]) -> None:
+        bucket.append(stream.read())
+        stream.close()
+
+    t_out = threading.Thread(target=_drain, args=(proc.stdout, stdout_chunks), daemon=True)
+    t_err = threading.Thread(target=_drain, args=(proc.stderr, stderr_chunks), daemon=True)
+    t_out.start()
+    t_err.start()
+
+    try:
+        proc.stdin.write(first.tobytes())
+        for frame in it:
+            proc.stdin.write(frame.tobytes())
+    except BrokenPipeError:
+        pass
+    finally:
+        proc.stdin.close()
+
+    proc.wait()
+    t_out.join()
+    t_err.join()
+    out = b"".join(stdout_chunks)
+    err = b"".join(stderr_chunks)
+    if proc.returncode != 0 or not out:
+        sys.stderr.write(err.decode(errors="replace"))
+        raise SystemExit("ffmpeg encode failed")
+    return out
+
+
+# --------------------------------------------------------------------------- #
 # JPEG stream framing (shared logic with components/masko_core)
 # --------------------------------------------------------------------------- #
 
@@ -323,7 +612,8 @@ def build(args) -> int:
     size = args.size
     bg_rgb = parse_colour(args.bg)
     bg_hex = "0x%02x%02x%02x" % bg_rgb
-    alpha = has_real_alpha(src)
+    in_args = _input_codec_args(src)
+    alpha = has_real_alpha(src, in_args=in_args)
 
     cw, ch = probe_resolution(src)
     print(f"source        : {src}")
@@ -339,41 +629,111 @@ def build(args) -> int:
     size = max(MCU, (size // MCU) * MCU)
 
     crop = None
-    if args.crop and alpha:
-        bx, by, bw, bh, nf = measure_bbox(src, size, size, args.fps, bg_rgb, alpha)
-        rx, ry, rw, rh = round_bbox(bx, by, bw, bh, size, size)
-        crop = (rx, ry, rw, rh)
-        print(f"  bbox        : union {bw}x{bh}+{bx}+{by} -> {rw}x{rh}+{rx}+{ry}"
-              f"  (MCU-aligned, {100*rw*rh/(size*size):.0f}% of canvas)")
-    elif args.crop:
-        print("  bbox        : skipped, source is opaque")
+    if args.interpolate:
+        try:
+            import cv2  # noqa: F401
+            import numpy  # noqa: F401
+        except ImportError:
+            raise SystemExit(
+                "--interpolate requires opencv-python-headless and numpy "
+                "(pip install opencv-python-headless numpy)"
+            )
 
-    # --- encode to a concatenated MJPEG stream -------------------------------- #
-    cmd = ["ffmpeg", "-hide_banner", "-y", "-v", "error"]
-    if alpha:
-        dur = _duration(src)
-        cmd += ["-f", "lavfi", "-t", str(dur),
-                "-i", f"color=c={bg_hex}:s={size}x{size}:r={args.fps}"]
-    cmd += ["-i", src, "-an", "-map_metadata", "-1"]
+        src_fps = probe_fps(src)
+        src_frames = decode_composited_frames(src, size, bg_rgb, alpha, in_args=in_args)
+        if args.crop and alpha:
+            bx, by, bw, bh = measure_bbox_from_frames(src_frames, bg_rgb)
+            rx, ry, rw, rh = round_bbox(bx, by, bw, bh, size, size)
+            crop = (rx, ry, rw, rh)
+            print(f"  bbox        : union {bw}x{bh}+{bx}+{by} -> {rw}x{rh}+{rx}+{ry}"
+                  f"  (MCU-aligned, {100*rw*rh/(size*size):.0f}% of canvas)")
+            src_frames = [f[ry:ry + rh, rx:rx + rw] for f in src_frames]
+        elif args.crop:
+            print("  bbox        : skipped, source is opaque")
 
-    chain = f"[1:v]fps={args.fps},scale={size}:{size}:flags=lanczos,setsar=1"
-    if crop:
-        x, y, w, h = crop
-        chain += f",crop={w}:{h}:{x}:{y}"
-    if alpha:
-        chain += ",format=rgba[fg]"
-        graph = chain + ";[0:v][fg]overlay=x=0:y=0,format=yuvj420p[out]"
-        cmd += ["-filter_complex", graph, "-map", "[out]"]
+        if args.cadence == "auto":
+            stride, raw_ratio = detect_cadence(src_frames, loop=args.loop)
+        elif args.cadence == "none":
+            stride, raw_ratio = 1, 1.0
+        else:
+            stride, raw_ratio = int(args.cadence), 1.0
+
+        native_count = len(src_frames)
+        keyframes = src_frames[::stride]
+        if len(keyframes) < 2:
+            keyframes = src_frames
+            stride = 1
+        del src_frames
+
+        import numpy as np
+
+        target_count = max(2, int(round((native_count / src_fps) * args.fps)))
+        diffs: list[float] = []
+
+        def _stream_and_measure():
+            first_f = None
+            prev_f = None
+            for f in iter_interpolated_frames(keyframes, target_count, loop=args.loop,
+                                              border_rgb=bg_rgb if alpha else None):
+                if first_f is None:
+                    first_f = f
+                else:
+                    diffs.append(float(np.mean(np.abs(f.astype(np.float32) - prev_f.astype(np.float32)))))
+                prev_f = f
+                yield f
+            if args.loop and first_f is not None and prev_f is not None and prev_f is not first_f:
+                diffs.append(float(np.mean(np.abs(first_f.astype(np.float32) - prev_f.astype(np.float32)))))
+
+        mjpeg_bytes = encode_rgb_frames_to_mjpeg(_stream_and_measure(), args.fps, args.quality)
+        if len(diffs) >= 10:
+            buckets = [float(np.mean(diffs[r::5])) for r in range(5)]
+            out_ratio = max(buckets) / max(1e-4, min(buckets))
+        else:
+            out_ratio = 1.0
+        print(f"  source fps  : {src_fps:.3f} ({native_count} native frames)")
+        cadence_note = f"stride={stride}"
+        if args.cadence == "auto":
+            cadence_note += f" (auto, even/odd ratio {raw_ratio:.2f}x)"
+        print(f"  cadence     : {cadence_note}")
+        print(f"  interpolate : {len(keyframes)} keyframes -> {target_count} frames "
+              f"@ {args.fps} fps (DIS optical flow, phase ratio {out_ratio:.2f}x)")
     else:
-        cmd += ["-vf", chain + ",format=yuvj420p"]
+        if args.crop and alpha:
+            bx, by, bw, bh, nf = measure_bbox(src, size, size, args.fps, bg_rgb, alpha, in_args=in_args)
+            rx, ry, rw, rh = round_bbox(bx, by, bw, bh, size, size)
+            crop = (rx, ry, rw, rh)
+            print(f"  bbox        : union {bw}x{bh}+{bx}+{by} -> {rw}x{rh}+{rx}+{ry}"
+                  f"  (MCU-aligned, {100*rw*rh/(size*size):.0f}% of canvas)")
+        elif args.crop:
+            print("  bbox        : skipped, source is opaque")
 
-    cmd += ["-c:v", "mjpeg", "-q:v", str(args.quality), "-f", "mjpeg", "-"]
-    mjpeg = subprocess.run(cmd, capture_output=True)
-    if mjpeg.returncode != 0 or not mjpeg.stdout:
-        sys.stderr.write(mjpeg.stderr.decode(errors="replace"))
-        raise SystemExit("ffmpeg encode failed")
+        # --- encode to a concatenated MJPEG stream ---------------------------- #
+        cmd = ["ffmpeg", "-hide_banner", "-y", "-v", "error"]
+        if alpha:
+            dur = _duration(src)
+            cmd += ["-f", "lavfi", "-t", str(dur),
+                    "-i", f"color=c={bg_hex}:s={size}x{size}:r={args.fps}"]
+        cmd += [*in_args, "-i", src, "-an", "-map_metadata", "-1"]
 
-    frames = index_mjpeg(mjpeg.stdout)
+        chain = f"[1:v]fps={args.fps},scale={size}:{size}:flags=lanczos,setsar=1"
+        if crop:
+            x, y, w, h = crop
+            chain += f",crop={w}:{h}:{x}:{y}"
+        if alpha:
+            chain += ",format=rgba[fg]"
+            graph = chain + ";[0:v][fg]overlay=x=0:y=0,format=yuvj420p[out]"
+            cmd += ["-filter_complex", graph, "-map", "[out]"]
+        else:
+            cmd += ["-vf", chain + ",format=yuvj420p"]
+
+        cmd += ["-c:v", "mjpeg", "-q:v", str(args.quality), "-f", "mjpeg", "-"]
+        mjpeg = subprocess.run(cmd, capture_output=True)
+        if mjpeg.returncode != 0 or not mjpeg.stdout:
+            sys.stderr.write(mjpeg.stderr.decode(errors="replace"))
+            raise SystemExit("ffmpeg encode failed")
+        mjpeg_bytes = mjpeg.stdout
+
+    frames = index_mjpeg(mjpeg_bytes)
     if len(frames) < 2:
         raise SystemExit(f"only {len(frames)} frame(s) encoded")
     frame_count = len(frames)
@@ -387,7 +747,7 @@ def build(args) -> int:
     payload = bytearray()
     entries = bytearray()
     for (s, e) in frames:
-        blob = mjpeg.stdout[s:e]
+        blob = mjpeg_bytes[s:e]
         # Pad FIRST, then record where the blob actually landed. Recording the
         # pre-pad offset makes every entry after the first point into the padding.
         payload += bytes((-(data_offset + len(payload))) % PAYLOAD_ALIGN)
@@ -519,13 +879,14 @@ def cmd_preview(args) -> int:
     h = read_header(data)
     w, hh = h["bbox_w"], h["bbox_h"]
     out = args.out or (os.path.splitext(args.pack)[0] + ".mp4")
-    proc = subprocess.Popen(
-        ["ffmpeg", "-hide_banner", "-y", "-v", "error",
-         "-f", "mjpeg", "-i", "pipe:0",
-         "-vf", f"scale={w}:{hh}",
-         "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "18",
-         "-movflags", "+faststart", out],
-        stdin=subprocess.PIPE, stderr=subprocess.PIPE)
+    cmd = ["ffmpeg", "-hide_banner", "-y", "-v", "error"]
+    if h["fps_num"] > 0 and h["fps_den"] > 0:
+        cmd += ["-r", f"{h['fps_num']}/{h['fps_den']}"]
+    cmd += ["-f", "mjpeg", "-i", "pipe:0",
+            "-vf", f"scale={w}:{hh}",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "18",
+            "-movflags", "+faststart", out]
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
     _, err = proc.communicate(input=data[h["data_offset"]:])
     if proc.returncode != 0:
         sys.stderr.write(err.decode(errors="replace"))
@@ -549,6 +910,11 @@ def main() -> int:
                    help="canvas size; rounded down to a multiple of the 16px MCU")
     b.add_argument("--crop", action="store_true", help="crop to the union bbox")
     b.add_argument("--loop", action="store_true", default=True)
+    b.add_argument("--interpolate", action="store_true",
+                   help="upsample frames via bidirectional DIS optical flow "
+                        "(requires opencv-python-headless and numpy)")
+    b.add_argument("--cadence", choices=("auto", "none", "2", "3", "4"), default="auto",
+                   help="source frame stride before interpolation (default: auto)")
     b.set_defaults(fn=build)
 
     i = sub.add_parser("inspect", help="dump the header")

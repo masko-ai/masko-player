@@ -31,7 +31,8 @@ panel.
 - ESP32-S3 board with PSRAM and at least 4 MB flash. The reference board has 8 MB PSRAM
   and 16 MB flash.
 - Python 3, `ffmpeg`, and `ffprobe` on your computer. `numpy` is optional and speeds up
-  mascot bounding-box measurement.
+  mascot bounding-box measurement; `opencv-python-headless` is optional and enables
+  `--interpolate` optical-flow upsampling.
 - The Waveshare ESP32-S3-Touch-AMOLED-1.75 board for the example as written.
 
 ### Build and flash the example
@@ -60,6 +61,15 @@ transparency onto a solid background before the file reaches the device.
 tools/masko_pack.py build mascot.mov --fps 24 --quality 9 --bg 000000 --crop -o loop.mkpk
 tools/masko_pack.py verify loop.mkpk
 tools/flash_pack.sh loop.mkpk
+```
+
+For smoother 60 fps packs from 24 fps sources (including clips animated on 2s), pass
+`--interpolate`. It detects alternating held/stepped frame pairs by default (`--cadence
+auto`, or override with `none`, `2`, `3`, or `4`) and synthesizes intermediate frames
+with bidirectional DIS optical flow:
+
+```bash
+tools/masko_pack.py build mascot.mov --fps 60 --interpolate --cadence auto --bg 000000 --crop -o loop60.mkpk
 ```
 
 `flash_pack.sh` writes the pack to the example's `masko` data partition. Connect the
