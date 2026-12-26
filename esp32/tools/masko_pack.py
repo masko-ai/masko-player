@@ -36,6 +36,7 @@ import os
 import struct
 import subprocess
 import sys
+import threading
 import zlib
 
 MAGIC = b"MKPK"
@@ -418,9 +419,9 @@ def cadence_uniformity(frames: list, loop: bool = True, period: int = 5) -> floa
     return max(buckets) / max(1e-4, min(buckets))
 
 
-def interpolate_frames(keyframes: list, target_count: int, loop: bool = True,
-                       border_rgb: tuple[int, int, int] | None = None) -> list:
-    """Resample keyframes to target_count frames via bidirectional DIS optical flow."""
+def iter_interpolated_frames(keyframes: list, target_count: int, loop: bool = True,
+                             border_rgb: tuple[int, int, int] | None = None):
+    """Yield target_count frames resampled via bidirectional DIS optical flow."""
     import cv2
     import numpy as np
 
@@ -445,8 +446,9 @@ def interpolate_frames(keyframes: list, target_count: int, loop: bool = True,
         warp_border_mode = cv2.BORDER_REPLICATE
         warp_border_val = (0.0, 0.0, 0.0)
 
-    out: list = [None] * target_count
-    pair_jobs: dict[tuple[int, int], list[tuple[int, float]]] = {}
+    # Cache only the active segment so memory stays O(1) relative to clip length.
+    cur_pair: tuple[int, int] | None = None
+    f01 = f10 = im0_f = im1_f = None
     for j in range(target_count):
         if loop:
             u = (j * k) / target_count
@@ -460,43 +462,57 @@ def interpolate_frames(keyframes: list, target_count: int, loop: bool = True,
             t = u - p
 
         if t < 1e-6:
-            out[j] = keyframes[p]
-        elif t > 1.0 - 1e-6:
-            out[j] = keyframes[p1]
-        else:
-            pair_jobs.setdefault((p, p1), []).append((j, t))
+            yield keyframes[p]
+            continue
+        if t > 1.0 - 1e-6:
+            yield keyframes[p1]
+            continue
 
-    gray_cache = [cv2.cvtColor(f, cv2.COLOR_RGB2GRAY) for f in keyframes]
-    for (p, p1), jobs in pair_jobs.items():
-        g0, g1 = gray_cache[p], gray_cache[p1]
-        f01 = dis.calc(g0, g1, None)
-        f10 = dis.calc(g1, g0, None)
-        im0_f = keyframes[p].astype(np.float32)
-        im1_f = keyframes[p1].astype(np.float32)
-        for j, t in jobs:
-            f01_at_0 = cv2.remap(f01, gx - t * f01[..., 0], gy - t * f01[..., 1],
-                                 cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
-            map0_x = gx - t * f01_at_0[..., 0]
-            map0_y = gy - t * f01_at_0[..., 1]
+        pair = (p, p1)
+        if pair != cur_pair:
+            g0 = cv2.cvtColor(keyframes[p], cv2.COLOR_RGB2GRAY)
+            g1 = cv2.cvtColor(keyframes[p1], cv2.COLOR_RGB2GRAY)
+            f01 = dis.calc(g0, g1, None)
+            f10 = dis.calc(g1, g0, None)
+            im0_f = keyframes[p].astype(np.float32)
+            im1_f = keyframes[p1].astype(np.float32)
+            cur_pair = pair
 
-            f10_at_1 = cv2.remap(f10, gx - (1.0 - t) * f10[..., 0],
-                                 gy - (1.0 - t) * f10[..., 1],
-                                 cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
-            map1_x = gx - (1.0 - t) * f10_at_1[..., 0]
-            map1_y = gy - (1.0 - t) * f10_at_1[..., 1]
+        f01_at_0 = cv2.remap(f01, gx - t * f01[..., 0], gy - t * f01[..., 1],
+                             cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+        map0_x = gx - t * f01_at_0[..., 0]
+        map0_y = gy - t * f01_at_0[..., 1]
 
-            w0 = cv2.remap(im0_f, map0_x, map0_y, cv2.INTER_CUBIC,
-                           borderMode=warp_border_mode, borderValue=warp_border_val)
-            w1 = cv2.remap(im1_f, map1_x, map1_y, cv2.INTER_CUBIC,
-                           borderMode=warp_border_mode, borderValue=warp_border_val)
-            out[j] = np.clip((1.0 - t) * w0 + t * w1, 0, 255).round().astype(np.uint8)
+        f10_at_1 = cv2.remap(f10, gx - (1.0 - t) * f10[..., 0],
+                             gy - (1.0 - t) * f10[..., 1],
+                             cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+        map1_x = gx - (1.0 - t) * f10_at_1[..., 0]
+        map1_y = gy - (1.0 - t) * f10_at_1[..., 1]
 
-    return out
+        w0 = cv2.remap(im0_f, map0_x, map0_y, cv2.INTER_CUBIC,
+                       borderMode=warp_border_mode, borderValue=warp_border_val)
+        w1 = cv2.remap(im1_f, map1_x, map1_y, cv2.INTER_CUBIC,
+                       borderMode=warp_border_mode, borderValue=warp_border_val)
+        yield np.clip((1.0 - t) * w0 + t * w1, 0, 255).round().astype(np.uint8)
 
 
-def encode_rgb_frames_to_mjpeg(frames: list, fps: int, quality: int) -> bytes:
-    """Encode RGB24 uint8 numpy frames into a concatenated baseline MJPEG stream."""
-    h, w = frames[0].shape[:2]
+def interpolate_frames(keyframes: list, target_count: int, loop: bool = True,
+                       border_rgb: tuple[int, int, int] | None = None) -> list:
+    """Resample keyframes to target_count frames via bidirectional DIS optical flow."""
+    return list(iter_interpolated_frames(keyframes, target_count, loop=loop,
+                                         border_rgb=border_rgb))
+
+
+def encode_rgb_frames_to_mjpeg(frames, fps: int, quality: int,
+                               width: int | None = None,
+                               height: int | None = None) -> bytes:
+    """Stream RGB24 uint8 numpy frames into ffmpeg and return concatenated MJPEG bytes."""
+    it = iter(frames)
+    first = next(it, None)
+    if first is None:
+        raise SystemExit("no frames to encode")
+    h, w = (height or first.shape[0]), (width or first.shape[1])
+
     cmd = ["ffmpeg", "-hide_banner", "-y", "-v", "error",
            "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{w}x{h}", "-r", str(fps),
            "-i", "pipe:0", "-an", "-map_metadata", "-1",
@@ -504,8 +520,34 @@ def encode_rgb_frames_to_mjpeg(frames: list, fps: int, quality: int) -> bytes:
            "-c:v", "mjpeg", "-q:v", str(quality), "-f", "mjpeg", "-"]
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    raw = b"".join(f.tobytes() for f in frames)
-    out, err = proc.communicate(input=raw)
+    assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+
+    stdout_chunks: list[bytes] = []
+    stderr_chunks: list[bytes] = []
+
+    def _drain(stream, bucket: list[bytes]) -> None:
+        bucket.append(stream.read())
+        stream.close()
+
+    t_out = threading.Thread(target=_drain, args=(proc.stdout, stdout_chunks), daemon=True)
+    t_err = threading.Thread(target=_drain, args=(proc.stderr, stderr_chunks), daemon=True)
+    t_out.start()
+    t_err.start()
+
+    try:
+        proc.stdin.write(first.tobytes())
+        for frame in it:
+            proc.stdin.write(frame.tobytes())
+    except BrokenPipeError:
+        pass
+    finally:
+        proc.stdin.close()
+
+    proc.wait()
+    t_out.join()
+    t_err.join()
+    out = b"".join(stdout_chunks)
+    err = b"".join(stderr_chunks)
     if proc.returncode != 0 or not out:
         sys.stderr.write(err.decode(errors="replace"))
         raise SystemExit("ffmpeg encode failed")
@@ -616,23 +658,45 @@ def build(args) -> int:
         else:
             stride, raw_ratio = int(args.cadence), 1.0
 
+        native_count = len(src_frames)
         keyframes = src_frames[::stride]
         if len(keyframes) < 2:
             keyframes = src_frames
             stride = 1
+        del src_frames
 
-        target_count = max(2, int(round((len(src_frames) / src_fps) * args.fps)))
-        out_frames = interpolate_frames(keyframes, target_count, loop=args.loop,
-                                        border_rgb=bg_rgb if alpha else None)
-        out_ratio = cadence_uniformity(out_frames, loop=args.loop)
-        print(f"  source fps  : {src_fps:.3f} ({len(src_frames)} native frames)")
+        import numpy as np
+
+        target_count = max(2, int(round((native_count / src_fps) * args.fps)))
+        diffs: list[float] = []
+
+        def _stream_and_measure():
+            first_f = None
+            prev_f = None
+            for f in iter_interpolated_frames(keyframes, target_count, loop=args.loop,
+                                              border_rgb=bg_rgb if alpha else None):
+                if first_f is None:
+                    first_f = f
+                else:
+                    diffs.append(float(np.mean(np.abs(f.astype(np.float32) - prev_f.astype(np.float32)))))
+                prev_f = f
+                yield f
+            if args.loop and first_f is not None and prev_f is not None and prev_f is not first_f:
+                diffs.append(float(np.mean(np.abs(first_f.astype(np.float32) - prev_f.astype(np.float32)))))
+
+        mjpeg_bytes = encode_rgb_frames_to_mjpeg(_stream_and_measure(), args.fps, args.quality)
+        if len(diffs) >= 10:
+            buckets = [float(np.mean(diffs[r::5])) for r in range(5)]
+            out_ratio = max(buckets) / max(1e-4, min(buckets))
+        else:
+            out_ratio = 1.0
+        print(f"  source fps  : {src_fps:.3f} ({native_count} native frames)")
         cadence_note = f"stride={stride}"
         if args.cadence == "auto":
             cadence_note += f" (auto, even/odd ratio {raw_ratio:.2f}x)"
         print(f"  cadence     : {cadence_note}")
-        print(f"  interpolate : {len(keyframes)} keyframes -> {len(out_frames)} frames "
+        print(f"  interpolate : {len(keyframes)} keyframes -> {target_count} frames "
               f"@ {args.fps} fps (DIS optical flow, phase ratio {out_ratio:.2f}x)")
-        mjpeg_bytes = encode_rgb_frames_to_mjpeg(out_frames, args.fps, args.quality)
     else:
         if args.crop and alpha:
             bx, by, bw, bh, nf = measure_bbox(src, size, size, args.fps, bg_rgb, alpha, in_args=in_args)
@@ -817,7 +881,7 @@ def cmd_preview(args) -> int:
     out = args.out or (os.path.splitext(args.pack)[0] + ".mp4")
     cmd = ["ffmpeg", "-hide_banner", "-y", "-v", "error"]
     if h["fps_num"] > 0 and h["fps_den"] > 0:
-        cmd += ["-framerate", f"{h['fps_num']}/{h['fps_den']}"]
+        cmd += ["-r", f"{h['fps_num']}/{h['fps_den']}"]
     cmd += ["-f", "mjpeg", "-i", "pipe:0",
             "-vf", f"scale={w}:{hh}",
             "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "18",

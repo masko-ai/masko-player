@@ -156,6 +156,15 @@ class EndToEndPackTests(unittest.TestCase):
             self.assertEqual(hdr["frame_count"], 120)
             self.assertTrue(hdr["header_crc_ok"])
 
+            preview_mp4 = os.path.join(tmp, "preview.mp4")
+            res_preview = subprocess.run(
+                [sys.executable, tool, "preview", out_mkpk, "-o", preview_mp4],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(res_preview.returncode, 0, res_preview.stdout + res_preview.stderr)
+            self.assertGreater(os.path.getsize(preview_mp4), 0)
+            self.assertAlmostEqual(masko_pack.probe_fps(preview_mp4), 60.0, delta=0.5)
+
 
 if __name__ == "__main__":
     unittest.main()
